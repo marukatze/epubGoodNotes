@@ -28,7 +28,7 @@ XHTML = "http://www.w3.org/1999/xhtml"
 BACK_TEXT = "(к тексту)"
 EM = " "                    # красная строка внутри склеенного абзаца
 WS = re.compile(r"[ \t\r\n]+")   # не \s: иначе схлопнутся неразрывные пробелы
-DIV = re.compile(r'<div id="footnote-(\d+)" class="_idFootnote">.*?</div>(?=\s*<div id="footnote-|\s*</section>)', re.S)
+DIV = re.compile(r'<div id="footnote-([РA-Za-z]?\d+)" class="_idFootnote">.*?</div>(?=\s*<div id="footnote-|\s*</section>)', re.S)
 OLD_NS, NEW_NS = 'xmlns:epub="https://www.idpf.org/2007/ops"', 'xmlns:epub="http://www.idpf.org/2007/ops"'
 
 
@@ -97,15 +97,21 @@ def render_single_paragraph(units):
 def build_aside(n, href, units, wrapper):
     a_open = f'<a class="_idFootnoteAnchor" role="doc-backlink" href="{href}">'
     link = a_open + BACK_TEXT + "</a>"
-    head = f'<aside id="footnote-{n:03d}" class="_idFootnote" epub:type="footnote" role="doc-footnote">'
+
+    n_str = str(n)
+    if n_str.startswith("Р"):
+        n_str = "R" + n_str[1:]  # Р1 -> R1
+
+    head = f'<aside id="footnote-{n_str}" class="_idFootnote" epub:type="footnote" role="doc-footnote">'
+
     if wrapper:
         pars = [x for k, x in units if k == "par"]
         assert all(k in ("par", "gap") for k, _ in units) and pars
         pars[-1] += " " + link
         return head + "<div>" + "".join(f'<p class="p1">{x}</p>' for x in pars) + "</div></aside>"
+
     body, prev = render_single_paragraph(units)
     return head + '<p class="p1">' + body + (" " if prev in ("par", None) else "<br/>") + link + "</p></aside>"
-
 
 def main(src, dst):
     zin = zipfile.ZipFile(src)
@@ -137,7 +143,7 @@ def main(src, dst):
         t = files[name].decode("utf-8")
 
         def fix(m):
-            n = int(m.group(1))
+            n = m.group(1)
             href, units = parse_note(m.group(0))
             if name.endswith("ch2.xhtml"):             # обратные ссылки примечаний на переименованные id
                 f, _, i = href.partition("#")
@@ -150,9 +156,44 @@ def main(src, dst):
         files[name] = DIV.sub(fix, t).encode("utf-8")
     print("сносок обработано:", dict(stat))
 
+    # 2б. примечания в "плоском" формате (id351, title5, p1) — исторические Р1, Р2...
+    # Ищем в файлах, где нет _idFootnote, но есть span id="idXXX" с title5 и p1
+    flat_note_files = [n for n in files if n.endswith(".xhtml") and b'class="title5"' in files[n]]
+    for name in flat_note_files:
+        t = files[name].decode("utf-8")
+        # Регулярка для блока: <span id="idXXX"><div class="title5"><p class="p">НОМЕР</p></div>ТЕКСТ</span>
+        # НОМЕР может быть 1, 2, ... или Р1, Р2, ...
+        pat = re.compile(
+            r'<span id="(id\d+)"><div class="title5">\s*<p class="p">([РA-Za-z]?\d+)</p>\s*</div>(.*?)</span>',
+            re.S
+        )
+
+        def flat_fix(m):
+            anchor_id = m.group(1)  # id351
+            num = m.group(2)  # Р1 или 1
+            body = m.group(3).strip()  # <p class="p1">...</p><p class="p1">...</p>
+            # Собираем все <p class="p1"> в один абзац через <br/> + красная строка
+            ps = re.findall(r'<p class="p1">(.*?)</p>', body, re.S)
+            if not ps:
+                return m.group(0)
+            content = ("<br/>" + EM).join(ps)
+
+            # Если номер начинается на "Р", добавляем префикс "R", чтобы id не дублировался
+            n_str = num
+            if n_str.startswith("Р"):
+                n_str = "R" + n_str[1:]
+
+            # Возвращаем готовый <aside> с правильным уникальным id
+            return (f'<aside id="footnote-{n_str}" class="_idFootnote" epub:type="footnote" role="doc-footnote">'
+                    f'<p class="p1">{content}</p></aside>')
+        t2, k = pat.subn(flat_fix, t)
+        if k:
+            files[name] = t2.encode("utf-8")
+            print(f"плоских примечаний обработано в {name}: {k}")
+
     # 3. фигурные скобки в тексте ссылки: {12} -> 12, {Р1} -> Р1
     # Kindle не принимает {12} за номер сноски; с обычным числом или буквой окошко появляется.
-    brace = re.compile(r'(<a\b[^>]*epub:type="noteref"[^>]*>)\{([РA-Za-z]?\d+)}(</a>)')
+    brace = re.compile(r'(<a\b[^>]*epub:type="noteref"[^>]*>)\{([РA-Za-z]?\d+)\}(</a>)')
     removed = 0
     for name, data in files.items():
         if name.endswith(".xhtml"):
@@ -170,11 +211,44 @@ def main(src, dst):
             fixed += 1
     print("namespace исправлен в файлах:", fixed)
 
+    # 5. ГЛОБАЛЬНОЕ РАЗВЕДЕНИЕ id: находим все aside, в тексте которых есть Р<цифра>,
+    # переименовываем их id в footnote-R<цифра> и правим все ссылки на них.
+    id_remap = {}  # old_id -> new_id
+    for name, data in files.items():
+        if not name.endswith(".xhtml"):
+            continue
+        t = data.decode("utf-8")
+        # Ищем все <aside id="footnote-XXX" ...> ... </aside>
+        for m in re.finditer(r'<aside\s+id="(footnote-[^"]+)"[^>]*>(.*?)</aside>', t, re.S):
+            old_id = m.group(1)
+            body = m.group(2)
+            # Если внутри есть <p class="p">Р<цифра></p> — это историческое примечание
+            if re.search(r'<p class="p">P\d+</p>', body):
+                num = old_id[len("footnote-"):]  # например, "001"
+                id_remap[old_id] = f"footnote-P{num}"
+
+    # Применяем карту ко всем файлам: и к id, и к href
+    if id_remap:
+        for name, data in files.items():
+            if not name.endswith(".xhtml"):
+                continue
+            t = data.decode("utf-8")
+            for old_id, new_id in id_remap.items():
+                # 1) меняем сам id в aside
+                t = t.replace(f'id="{old_id}"', f'id="{new_id}"')
+                # 2) меняем href="...#old_id" и href="...#old_id-backlink"
+                t = re.sub(
+                    rf'(href="[^"]*#){re.escape(old_id)}(-backlink)?"',
+                    lambda mm: mm.group(1) + new_id + (mm.group(2) or "") + '"',
+                    t
+                )
+            files[name] = t.encode("utf-8")
+        print(f"разведены Р-id: {len(id_remap)} (пример: {list(id_remap.items())[:3]})")
+
     with zipfile.ZipFile(dst, "w") as zout:
         for name in order:
             zout.writestr(name, files[name],
                           compress_type=zipfile.ZIP_STORED if name == "mimetype" else zipfile.ZIP_DEFLATED)
-
 
 if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])
