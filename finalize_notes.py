@@ -57,7 +57,7 @@ def parse_note(div_xml):
     for ch in list(p)[1:]:
         assert (ch.tail or "").strip() == "", "текст между блоками"
         tag, cls = local(ch), ch.get("class")
-        if tag == "p" and cls in ("p1", "subtitle"):
+        if (tag == "p" and cls in ("p1", "subtitle")) or (tag == "div" and cls == "title5"):
             units.append(("par", inner_xml(ch)))
         elif tag == "p" and cls == "empty-line":
             units.append(("gap", None))
@@ -131,6 +131,9 @@ def main(src, dst):
     # 2. сноски
     stat = Counter()
     for name in NOTE_FILES:
+        if name not in files:
+            print(f"Предупреждение: файл {name} не найден, пропускаем.")
+            continue
         t = files[name].decode("utf-8")
 
         def fix(m):
@@ -147,9 +150,9 @@ def main(src, dst):
         files[name] = DIV.sub(fix, t).encode("utf-8")
     print("сносок обработано:", dict(stat))
 
-    # 3. фигурные скобки в тексте ссылки: {12} -> 12. Kindle не принимает {12} за номер сноски
-    # и не показывает окошко (проверено); с обычным числом окошко появляется.
-    brace = re.compile(r'(<a\b[^>]*epub:type="noteref"[^>]*>)\{(\d+)\}(</a>)')
+    # 3. фигурные скобки в тексте ссылки: {12} -> 12, {Р1} -> Р1
+    # Kindle не принимает {12} за номер сноски; с обычным числом или буквой окошко появляется.
+    brace = re.compile(r'(<a\b[^>]*epub:type="noteref"[^>]*>)\{([РA-Za-z]?\d+)}(</a>)')
     removed = 0
     for name, data in files.items():
         if name.endswith(".xhtml"):
